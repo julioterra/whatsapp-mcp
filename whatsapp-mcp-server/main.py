@@ -257,7 +257,8 @@ def transcribe_audio(message_id: str, chat_jid: str, language: str = None) -> Di
     Downloads the audio if it is not already on disk, then transcribes it
     locally. Results are cached, so asking for the same message twice is
     instant. Use this whenever a message shows media_type 'audio' and you
-    need to know what was said.
+    need to know what was said. For more than one message, use
+    transcribe_audio_batch instead: it is much faster.
 
     Args:
         message_id: The ID of the message containing the audio
@@ -306,6 +307,85 @@ def transcribe_audio(message_id: str, chat_jid: str, language: str = None) -> Di
         "cached": result.cached,
         "model": result.model
     }
+
+@mcp.tool()
+def transcribe_audio_batch(messages: List[Dict[str, str]], language: str = None) -> List[Dict[str, Any]]:
+    """Transcribe several WhatsApp voice messages in one go.
+
+    Prefer this over repeated transcribe_audio calls whenever there is more
+    than one message: the speech model is loaded once for the whole batch
+    instead of once per message. Already-transcribed messages come straight
+    from cache.
+
+    Args:
+        messages: The messages to transcribe, each as
+                  {"message_id": "...", "chat_jid": "..."}
+        language: Optional ISO code ('en', 'pt') applied to every message.
+                  Leave unset to detect automatically per message.
+
+    Returns:
+        One dictionary per message, in the same order, each carrying its
+        message_id and chat_jid plus either the transcript fields or a
+        failure message. One failed message does not affect the others.
+    """
+    results: List[Optional[Dict[str, Any]]] = [None] * len(messages)
+    pending = []  # (index, message_id, chat_jid, file_path)
+
+    def fail(i, message_id, chat_jid, why):
+        results[i] = {"message_id": message_id, "chat_jid": chat_jid,
+                      "success": False, "message": why}
+
+    def ok(i, message_id, chat_jid, t):
+        results[i] = {
+            "message_id": message_id, "chat_jid": chat_jid, "success": True,
+            "text": t.text, "language": t.language,
+            "duration_seconds": round(t.duration_seconds, 1),
+            "cached": t.cached, "model": t.model,
+        }
+
+    for i, entry in enumerate(messages):
+        message_id = (entry or {}).get("message_id")
+        chat_jid = (entry or {}).get("chat_jid")
+        if not message_id or not chat_jid:
+            fail(i, message_id, chat_jid, "Each entry needs message_id and chat_jid")
+            continue
+
+        media_type = whatsapp_get_media_type(message_id, chat_jid)
+        if media_type is None:
+            fail(i, message_id, chat_jid, "No such message, or it carries no media")
+            continue
+        if media_type != "audio":
+            fail(i, message_id, chat_jid, f"Message media type is '{media_type}', not audio")
+            continue
+
+        cached = transcription.get_cached(message_id, chat_jid)
+        if cached is not None:
+            ok(i, message_id, chat_jid, cached)
+            continue
+
+        file_path = whatsapp_download_media(message_id, chat_jid)
+        if not file_path:
+            fail(i, message_id, chat_jid,
+                 "Could not download the audio. Is the WhatsApp bridge running?")
+            continue
+        pending.append((i, message_id, chat_jid, file_path))
+
+    if pending:
+        try:
+            outcomes = transcription.transcribe_messages(
+                [(m, c, p) for _, m, c, p in pending], language=language
+            )
+        except Exception as e:
+            outcomes = [f"Transcription failed: {e}"] * len(pending)
+        for (i, message_id, chat_jid, _), outcome in zip(pending, outcomes):
+            if isinstance(outcome, str):
+                fail(i, message_id, chat_jid,
+                     outcome if outcome.startswith("Transcription failed")
+                     else f"Transcription failed: {outcome}")
+            else:
+                ok(i, message_id, chat_jid, outcome)
+
+    return results
 
 if __name__ == "__main__":
     # Initialize and run the server
