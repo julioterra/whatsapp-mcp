@@ -815,7 +815,9 @@ func storeMessageEvent(messageStore *MessageStore, chatJID string, msg *events.M
 		// to store. But a silent drop here is indistinguishable from a message
 		// that never arrived, and telling those two apart after the fact is
 		// expensive, so say which type went unstored.
-		logger.Debugf("Not storing %s in %s: no text or media (%s)",
+		// Infof, not Debugf: the client logger runs at INFO, and a Debug line
+		// here never printed, which made drops invisible in practice.
+		logger.Infof("Not storing %s in %s: no text or media (%s)",
 			msg.Info.ID, chatJID, messageTypeName(msg.Message))
 		return "", "", "", false
 	}
