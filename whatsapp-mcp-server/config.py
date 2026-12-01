@@ -131,7 +131,9 @@ def _resolve_bridge_url() -> str:
     if explicit:
         return explicit.rstrip("/")
     port = _entry.get("port", "8080")
-    return f"http://localhost:{port}"
+    # 127.0.0.1, not localhost: the bridge listens on IPv4 loopback only, and
+    # localhost may resolve to ::1 first.
+    return f"http://127.0.0.1:{port}"
 
 
 BRIDGE_URL = _resolve_bridge_url()

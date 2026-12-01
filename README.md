@@ -33,7 +33,7 @@ Every `send_*` function should show a commented-out decorator.
 
 Two processes:
 
-- **`whatsapp-bridge/`** (Go) — connects to WhatsApp, handles QR authentication, mirrors messages into SQLite, and serves a small REST API on `localhost:8080`.
+- **`whatsapp-bridge/`** (Go) — connects to WhatsApp, handles QR authentication, mirrors messages into SQLite, and serves a small REST API on `127.0.0.1:8080` (this Mac only).
 - **`whatsapp-mcp-server/`** (Python) — the MCP server Claude talks to.
 
 Reads and writes take different paths, which is worth knowing when something looks stale:
@@ -260,6 +260,8 @@ go run main.go work
 
 Scan with the other phone. Two windows, two accounts, both running.
 
+Once each account is linked, you can stop keeping windows open: `./always-on.sh install` turns every bridge into a background service that starts at login and restarts itself. See [step 11 of the install guide](INSTALL.md#11-keep-the-bridges-running-recommended).
+
 The first time each account connects it downloads your message history. That can take fifteen minutes or more on a busy account.
 
 ### 3. Tell Claude about them
@@ -335,13 +337,16 @@ Everything can also be overridden with environment variables, which take precede
 | `WHATSAPP_STORE_DIR` | `store`, or `store-<name>` for a named account | both |
 | `WHATSAPP_BRIDGE_PORT` | `8080`, or the port from `instances.conf` | bridge |
 | `WHATSAPP_ACCOUNT_NUMBER` | the number from `instances.conf` | bridge |
-| `WHATSAPP_BRIDGE_URL` | `http://localhost:<port>` | server |
+| `WHATSAPP_BRIDGE_URL` | `http://127.0.0.1:<port>` | server |
 | `WHATSAPP_INSTANCE_DESCRIPTION` | the description from `instances.conf` | both |
 | `WHATSAPP_INSTANCES_FILE` | `whatsapp-bridge/instances.conf` | both |
 | `WHATSAPP_MEDIA_DIR` | unset — downloads stay in `<store>/` | bridge |
 | `WHATSAPP_MESSAGES_DB` | `<store>/messages.db` | server |
 | `WHATSAPP_TRANSCRIPTS_DB` | `<store>/transcriptions.db` | server |
 | `WHATSAPP_WHISPER_MODEL` | `mlx-community/whisper-large-v3-turbo` | server |
+| `WHATSAPP_UNATTENDED` | unset — set by `always-on.sh`: stop instead of showing a QR code | bridge |
+| `WHATSAPP_LOG_DIR` | unset — output stays on the terminal; set: one log file per day there | bridge |
+| `WHATSAPP_LOG_DAYS` | `30` — daily logs older than this are deleted | bridge |
 
 A relative `WHATSAPP_STORE_DIR` is resolved against `whatsapp-bridge/` by both processes, so one value configures the pair. A bad port falls back to the default rather than refusing to start, and an empty value counts as unset.
 
@@ -371,7 +376,7 @@ The Python test synthesises its own speech with macOS `say` rather than shipping
 | Results stop at an old date | Bridge started from the wrong directory, or disconnected |
 | Empty results after fresh auth | History sync still running — can take 15+ minutes |
 | Sudden disconnect | Device unlinked, or WhatsApp's 4-device limit hit |
-| Second bridge won't start | Port already taken — give it its own `WHATSAPP_BRIDGE_PORT` |
+| Bridge exits with `port … is already in use` | Another bridge holds that port: the same account still running in Terminal or as a background service (`./always-on.sh status`), or a second account that needs its own port |
 | Two instances show the same messages | They share a `WHATSAPP_STORE_DIR`. Give each its own and re-link |
 | A message you can see on your phone is missing | It only ever arrived through history sync, which is lossy. See [How messages arrive](#how-messages-arrive) |
 
