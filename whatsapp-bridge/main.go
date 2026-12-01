@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -1139,8 +1140,27 @@ func extractDirectPathFromURL(rawURL string) string {
 	return directPath
 }
 
+// listenAddr is loopback only. The API includes /api/send and serves media
+// from a personal account; on all interfaces, anyone on the same Wi-Fi could
+// call it. Both consumers -- the MCP server and curl checks -- run on this Mac.
+func listenAddr(port int) string {
+	return fmt.Sprintf("127.0.0.1:%d", port)
+}
+
+// claimPort binds the API port before WhatsApp is contacted. If the port is
+// taken, another bridge -- often the same account left running in a Terminal
+// while a launch agent starts it again -- is already up, and connecting would
+// run two copies of one session. Failing here keeps that from happening.
+func claimPort(port int) (net.Listener, error) {
+	ln, err := net.Listen("tcp", listenAddr(port))
+	if err != nil {
+		return nil, fmt.Errorf("port %d is already in use, probably by another bridge for this account; stop it first: %w", port, err)
+	}
+	return ln, nil
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, listener net.Listener) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -1239,18 +1259,24 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
-	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
+	fmt.Printf("Starting REST API server on %s...\n", listener.Addr())
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := http.Serve(listener, nil); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
 }
 
 func main() {
+	// First, so every line below lands in the day's log when running
+	// unattended (see logs.go).
+	if err := startDailyLog(); err != nil {
+		fmt.Printf("Error: cannot write logs: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Say which account this process serves, so two bridges in two terminals
 	// are told apart at a glance.
 	loadSettings()
@@ -1280,6 +1306,12 @@ func main() {
 		fmt.Printf("Downloads: %s (set media_dir in %s to change)\n", storeDir, instancesFile)
 	}
 
+	listener, err := claimPort(bridgePort)
+	if err != nil {
+		fmt.Printf("Error: %v\n", err)
+		os.Exit(1)
+	}
+
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
@@ -1290,13 +1322,13 @@ func main() {
 	// Create directory for database if it doesn't exist
 	if err := os.MkdirAll(storeDir, 0755); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
-		return
+		os.Exit(1)
 	}
 
 	container, err := sqlstore.New(context.Background(), "sqlite3", "file:"+storePath("whatsapp.db")+"?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
-		return
+		os.Exit(1)
 	}
 
 	// Get device store - This contains session information
@@ -1308,7 +1340,7 @@ func main() {
 			logger.Infof("Created new device")
 		} else {
 			logger.Errorf("Failed to get device: %v", err)
-			return
+			os.Exit(1)
 		}
 	}
 
@@ -1316,14 +1348,14 @@ func main() {
 	client := whatsmeow.NewClient(deviceStore, logger)
 	if client == nil {
 		logger.Errorf("Failed to create WhatsApp client")
-		return
+		os.Exit(1)
 	}
 
 	// Initialize message store
 	messageStore, err := NewMessageStore()
 	if err != nil {
 		logger.Errorf("Failed to initialize message store: %v", err)
-		return
+		os.Exit(1)
 	}
 	defer messageStore.Close()
 
@@ -1342,7 +1374,12 @@ func main() {
 			logger.Infof("Connected to WhatsApp")
 
 		case *events.LoggedOut:
-			logger.Warnf("Device logged out, please scan QR code to log in again")
+			// whatsmeow deletes the link concurrently with this event, so
+			// hand it to main to disconnect and exit rather than exiting here.
+			select {
+			case loggedOut <- struct{}{}:
+			default:
+			}
 		}
 	})
 
@@ -1350,13 +1387,17 @@ func main() {
 	connected := make(chan bool, 1)
 
 	// Connect to WhatsApp
-	if client.Store.ID == nil {
+	if client.Store.ID == nil && unattended {
+		// A QR code shown to no one is wasted: each one is a fresh request to
+		// WhatsApp, repeated for three minutes and then again on every restart.
+		stopForPerson(fmt.Sprintf("%q is not linked to a phone. Link it in Terminal: go run main.go %s", instanceName, instanceName))
+	} else if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
 		qrChan, _ := client.GetQRChannel(context.Background())
 		err = client.Connect()
 		if err != nil {
 			logger.Errorf("Failed to connect: %v", err)
-			return
+			os.Exit(1)
 		}
 
 		// Print QR code for pairing with phone
@@ -1376,14 +1417,14 @@ func main() {
 			fmt.Println("\nSuccessfully connected and authenticated!")
 		case <-time.After(3 * time.Minute):
 			logger.Errorf("Timeout waiting for QR code scan")
-			return
+			os.Exit(1)
 		}
 	} else {
 		// Already logged in, just connect
 		err = client.Connect()
 		if err != nil {
 			logger.Errorf("Failed to connect: %v", err)
-			return
+			os.Exit(1)
 		}
 		connected <- true
 	}
@@ -1392,22 +1433,29 @@ func main() {
 	time.Sleep(2 * time.Second)
 
 	if !client.IsConnected() {
+		// An expired link shows up here first, as a connect failure that
+		// also raises LoggedOut. That needs a person; anything else may be
+		// transient (no network yet at boot) and is worth retrying.
+		select {
+		case <-loggedOut:
+			stopForPerson(loggedOutMessage())
+		default:
+		}
 		logger.Errorf("Failed to establish stable connection")
-		return
+		os.Exit(1)
 	}
 
 	// Confirm which account actually answered the QR scan before syncing
 	// anything into this instance's store.
 	if err := confirmAccount(client); err != nil {
-		fmt.Printf("\n%v\n", err)
 		client.Disconnect()
-		os.Exit(1)
+		stopForPerson(err.Error())
 	}
 
 	fmt.Println("\n✓ Connected to WhatsApp!")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, bridgePort)
+	startRESTServer(client, messageStore, listener)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1415,12 +1463,38 @@ func main() {
 
 	fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
 
-	// Wait for termination signal
-	<-exitChan
+	// Wait for termination signal, or for the phone to end the link. Staying
+	// up after a logout would keep the API answering while nothing new could
+	// ever arrive -- a bridge that looks healthy and is not.
+	select {
+	case <-exitChan:
+		fmt.Println("Disconnecting...")
+		client.Disconnect()
+	case <-loggedOut:
+		client.Disconnect()
+		stopForPerson(loggedOutMessage())
+	}
+}
 
-	fmt.Println("Disconnecting...")
-	// Disconnect client
-	client.Disconnect()
+// unattended is set by the launch agent (always-on.sh). It means no one is
+// watching the output, so nothing that needs a person -- a QR code above all
+// -- should be attempted.
+var unattended = os.Getenv("WHATSAPP_UNATTENDED") != ""
+
+// loggedOut carries whatsmeow's LoggedOut event from its handler to main.
+var loggedOut = make(chan struct{}, 1)
+
+func loggedOutMessage() string {
+	return fmt.Sprintf("%q was logged out by the phone, or its link expired. Re-link it in Terminal: go run main.go %s", instanceName, instanceName)
+}
+
+// stopForPerson exits for a problem only a person can fix. The exit code is 0
+// on purpose: the launch agent restarts the bridge only when it exits
+// non-zero, so this stops it instead of retrying something that cannot work.
+// Every other failure exits 1 and is retried.
+func stopForPerson(msg string) {
+	fmt.Printf("\nNEEDS ATTENTION: %s\n", msg)
+	os.Exit(0)
 }
 
 // GetChatName determines the appropriate name for a chat based on JID and other info

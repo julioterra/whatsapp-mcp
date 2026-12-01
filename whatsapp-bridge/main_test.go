@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -878,5 +879,123 @@ func TestDownloadMediaDoesNotServeAnotherMessagesFile(t *testing.T) {
 	}
 	if err == nil {
 		t.Errorf("second image: got success, want a download attempt to fail on the missing URL")
+	}
+}
+
+// The API includes /api/send. Listening beyond loopback would expose it to
+// anyone on the same network, which matters on a laptop that changes Wi-Fi.
+func TestListenAddrIsLoopback(t *testing.T) {
+	if got := listenAddr(8080); got != "127.0.0.1:8080" {
+		t.Errorf("listenAddr(8080) = %q, want loopback only", got)
+	}
+}
+
+// A second bridge for the same account must fail before it reaches WhatsApp,
+// not connect and then discover its port is taken.
+func TestClaimPortRefusesATakenPort(t *testing.T) {
+	first, err := claimPort(0)
+	if err != nil {
+		t.Fatalf("claiming a free port: %v", err)
+	}
+	defer first.Close()
+
+	port := first.Addr().(*net.TCPAddr).Port
+	if second, err := claimPort(port); err == nil {
+		second.Close()
+		t.Fatalf("claimPort(%d) succeeded while the port was held", port)
+	}
+}
+
+func TestPruneLogsKeepsRecentDays(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 1, 9, 30, 0, 0, time.Local)
+	files := map[string]bool{ // name -> should survive
+		"bridge-2026-12-01.log":   true,  // today
+		"bridge-2026-11-01.log":   true,  // exactly 30 days back
+		"bridge-2026-10-31.log":   false, // 31 days back
+		"bridge-2025-06-15.log":   false,
+		"bridge-2026-10-31.log.1": true, // not a daily log: leave it alone
+		"notes.txt":               true,
+	}
+	for name := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Modification time must not matter, only the date in the name.
+	old := filepath.Join(dir, "bridge-2025-06-15.log")
+	if err := os.Chtimes(old, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pruneLogs(dir, now, 30); err != nil {
+		t.Fatalf("pruneLogs: %v", err)
+	}
+	for name, keep := range files {
+		_, err := os.Stat(filepath.Join(dir, name))
+		if exists := err == nil; exists != keep {
+			t.Errorf("%s: exists=%v, want %v", name, exists, keep)
+		}
+	}
+}
+
+func TestLogFileName(t *testing.T) {
+	day := time.Date(2026, 3, 7, 23, 59, 0, 0, time.Local)
+	if got := logFileName(day); got != "bridge-2026-03-07.log" {
+		t.Errorf("logFileName = %q", got)
+	}
+	if !logFilePattern.MatchString(logFileName(day)) {
+		t.Error("pruneLogs would not recognise the files it is meant to delete")
+	}
+}
+
+// An always-on bridge never restarts, so the switch to a new file and the
+// pruning must both happen inside one long-running process as days pass.
+func TestDailyLogRotatesWhileRunning(t *testing.T) {
+	dir := t.TempDir()
+	var current string
+	d := &dailyLog{dir: dir, keep: 30, redirect: func(f *os.File) error {
+		current = filepath.Base(f.Name())
+		return nil
+	}}
+	defer func() {
+		if d.file != nil {
+			d.file.Close()
+		}
+	}()
+
+	start := time.Date(2026, 1, 1, 23, 58, 0, 0, time.Local)
+	// Run 45 days at the bridge's real cadence near each midnight, and
+	// hourly in between, without ever "restarting".
+	for day := 0; day < 45; day++ {
+		base := start.AddDate(0, 0, day)
+		for _, step := range []time.Duration{0, time.Minute, 2 * time.Minute, 3 * time.Minute, time.Hour, 12 * time.Hour} {
+			now := base.Add(step)
+			if err := d.rotate(now); err != nil {
+				t.Fatalf("rotate(%v): %v", now, err)
+			}
+			if want := logFileName(now); current != want {
+				t.Fatalf("at %v output goes to %s, want %s", now, current, want)
+			}
+		}
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := start.AddDate(0, 0, 44).Add(12 * time.Hour)
+	if len(entries) != 31 { // today plus the 30 days before it
+		names := []string{}
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("after 45 days of uptime, %d log files remain, want 31: %v", len(entries), names)
+	}
+	if _, err := os.Stat(filepath.Join(dir, logFileName(last))); err != nil {
+		t.Errorf("today's log is missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, logFileName(last.AddDate(0, 0, -31)))); err == nil {
+		t.Error("a log 31 days old survived")
 	}
 }

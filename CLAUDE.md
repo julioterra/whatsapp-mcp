@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A fork of [lharries/whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) that gives Claude **read-only** access to a personal WhatsApp account. Two processes:
 
-- `whatsapp-bridge/` — Go. Connects to WhatsApp via the multi-device protocol (whatsmeow), mirrors messages into SQLite, and serves a small REST API on `localhost:8080`. Must be running for anything to work.
+- `whatsapp-bridge/` — Go. Connects to WhatsApp via the multi-device protocol (whatsmeow), mirrors messages into SQLite, and serves a small REST API on `127.0.0.1:8080` (this Mac only). Must be running for anything to work.
 - `whatsapp-mcp-server/` — Python MCP server (FastMCP, stdio transport). Exposes the database to Claude Desktop as tools.
 
 The fork exists to run **one instance per WhatsApp account** rather than one install total. See "Running multiple accounts" below.
@@ -54,7 +54,7 @@ Merging upstream can revert either one. After any `git merge upstream/main`:
 Reads and writes take different paths, which is why a stale-looking bug is usually a bridge problem, not an MCP problem:
 
 - **Reads** (`list_messages`, `list_chats`, `search_contacts`, `get_message_context`, …) never touch the bridge. `whatsapp.py` opens `whatsapp-bridge/store/messages.db` directly with `sqlite3`. They still return data when the bridge is down — just increasingly stale data.
-- **`download_media`** and the disabled `send_*` functions POST to `http://localhost:8080/api/{download,send}` on the bridge. These are the only calls that need the Go process alive.
+- **`download_media`** and the disabled `send_*` functions POST to `http://127.0.0.1:8080/api/{download,send}` on the bridge. These are the only calls that need the Go process alive.
 
 The bridge writes to SQLite from two sources: live `events.Message` (`handleMessage`) and WhatsApp's bulk `events.HistorySync` (`handleHistorySync`), which arrives in bursts after pairing. Both funnel into `storeMessageEvent`, and that is load-bearing — the two paths drifted apart once and it cost 151 messages.
 
@@ -182,15 +182,38 @@ Relative `WHATSAPP_STORE_DIR` resolves against `whatsapp-bridge/` in both proces
 | `WHATSAPP_STORE_DIR` | `store`, or `store-<name>` when named |
 | `WHATSAPP_BRIDGE_PORT` | `8080`, or the conf file's port |
 | `WHATSAPP_ACCOUNT_NUMBER` | the conf file's number |
-| `WHATSAPP_BRIDGE_URL` | `http://localhost:<port>` |
+| `WHATSAPP_BRIDGE_URL` | `http://127.0.0.1:<port>` |
 | `WHATSAPP_INSTANCE_DESCRIPTION` | the conf file's description |
 | `WHATSAPP_INSTANCES_FILE` | `instances.conf` |
 | `WHATSAPP_MEDIA_DIR` | unset — attachments stay in `<store>/` |
 | `WHATSAPP_MESSAGES_DB` | `<store>/messages.db` |
 | `WHATSAPP_TRANSCRIPTS_DB` | `<store>/transcriptions.db` |
 | `WHATSAPP_WHISPER_MODEL` | `mlx-community/whisper-large-v3-turbo` |
+| `WHATSAPP_UNATTENDED` | unset — set by the launch agent: never show a QR code |
+| `WHATSAPP_LOG_DIR` | unset — output stays on the terminal; set: daily log files there |
+| `WHATSAPP_LOG_DAYS` | `30` |
 
 Defaults reproduce the original single-account layout. A bad port falls back rather than refusing to start; an empty value counts as unset so a blank store dir cannot point at the filesystem root.
+
+## Running always-on (launchd)
+
+`whatsapp-bridge/always-on.sh` turns each linked account into a per-user launch agent, `~/Library/LaunchAgents/local.whatsapp-bridge.<name>.plist`, that starts at login and restarts on exit. User-facing steps are in INSTALL.md step 11. Only the bridges get agents: Claude Desktop spawns the MCP servers itself over stdio.
+
+The agents run a **built binary** at `~/.local/bin/whatsapp-bridge`, not `go run`, so a code change does nothing until `./always-on.sh restart` rebuilds it. That is the first thing to check when a fix "didn't work" on an always-on machine.
+
+Properties to keep if you touch this:
+
+- **The bridge listens on `127.0.0.1` only** (`listenAddr`, with a test). It used to bind every interface, which put `/api/send` on any Wi-Fi network a laptop joined. The read-only invariant closes the *MCP* surface; this closes the network one. The MCP server's default `BRIDGE_URL` is `127.0.0.1`, not `localhost`, because `localhost` may resolve to `::1` first.
+- **The port is claimed before WhatsApp is contacted** (`claimPort`). Before this, a bridge whose port was taken printed an error from a goroutine and kept its WhatsApp connection open — so a Terminal bridge plus its launch agent was two copies of one session, which the "never run two copies" rule forbids. Now the second one exits before connecting. Do not move `claimPort` after `client.Connect`.
+- **Exit codes mean something, and the agent depends on them.** Exit 1 = transient (no network at boot, connect failure): launchd restarts it after `ThrottleInterval`. Exit 0 via `stopForPerson` = only a person can fix it (not linked, logged out / link expired, wrong phone): the agent's `KeepAlive` is `SuccessfulExit: false`, so it stays stopped. A new failure path in `main` must pick one deliberately. A bare `return` exits 0 and silently means "never retry" — that was every failure's behaviour before, which would have left a bridge dead after booting offline.
+- **Unattended bridges never show a QR code.** The agent sets `WHATSAPP_UNATTENDED=1`; an unlinked store then stops with one `NEEDS ATTENTION:` line instead of requesting codes from WhatsApp for three minutes, every restart. Linking always happens in Terminal (see Re-authentication). `always-on.sh status` reads that line back from the log.
+- **A logout while running stops the bridge** (the `loggedOut` channel). Previously it logged a warning and stayed up with the API answering, looking healthy while nothing could arrive. whatsmeow deletes the link concurrently with dispatching `LoggedOut`, so the handler only signals and `main` disconnects and exits.
+- **The script refuses an account without `store-<name>/whatsapp.db`**, so a never-linked account is caught at install time rather than at login.
+- **Logs contain message text** — `handleMessage` prints every body. Under the agent they go to `store-<name>/logs/bridge-YYYY-MM-DD.log` (dir 700, files 600, inside the gitignored store). Never point them at `/tmp`, `~/Library/Logs`, or anywhere shared, and quote them with `grep` for status lines, not `tail`.
+- **The bridge rotates and prunes its own logs** (`logs.go`), because launchd can only append to one file forever and the alternatives — `newsyslog` (needs root) or copy-and-truncate from outside — either need privileges or lose lines. `WHATSAPP_LOG_DIR` turns it on; unset, output stays on the terminal. It replaces fds 1 and 2 with `dup2`, so whatsmeow's logger and runtime panics follow without any code knowing. It checks the date every minute instead of sleeping until midnight, because a long timer can fire late when a laptop sleeps through it. `pruneLogs` deletes by the date in the *name*, not mtime, and ignores files that don't match the pattern; there is a test for each. Retention is `WHATSAPP_LOG_DAYS`, default 30.
+- **Status checks need a timeout.** Because the port is claimed before connecting, a bridge that is still connecting, or waiting on a QR scan in Terminal, holds the port but serves nothing, and a request to it hangs rather than failing.
+
+When a link expires, the bridge stops and stays stopped until re-linked (it tries once more at each login). Re-link with `./always-on.sh stop <name>`, `go run main.go <name>` in Terminal, then `./always-on.sh install <name>`.
 
 ## Commands
 
@@ -231,7 +254,7 @@ cd whatsapp-mcp-server && uv sync
 **Check the bridge is alive:**
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' -X POST http://localhost:8080/api/download   # 400 = up
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8080/api/download   # 400 = up
 ```
 
 **Inspect the database** — counts and schema, not message text (see Data sensitivity):
@@ -277,6 +300,8 @@ Copy `messages.db` aside before doing it, always. Re-authenticating replaces a c
 | A message visible on the phone is absent | It only ever arrived via history sync, which is lossy. Check `whatsmeow_message_secrets` to tell "bridge dropped it" from "never sent" |
 | `FOREIGN KEY constraint failed` on store | A message is being written before its chat row. See the handler rules above |
 | Send tools visible | Invariant broken. Stop and flag. |
+| Bridge exits `port … is already in use` | Another bridge holds the port — often the same account in both Terminal and its launch agent. `./always-on.sh status` |
+| Code fix has no effect on an always-on machine | The agent runs the built binary. `./always-on.sh restart` |
 | Sudden disconnect | Device unlinked, or the 4-device cap was hit |
 | `CGO_ENABLED=0` build error | `go-sqlite3` needs cgo; a C toolchain must be on PATH |
 | Two attachments come back as the same file | Bridge is running a binary from before the media filename fix. Restart it, and delete the already-downloaded files that two messages claim |

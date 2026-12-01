@@ -63,19 +63,19 @@ check("instance name", d["name"] == "whatsapp", d["name"])
 check("server name", d["server"] == "whatsapp", d["server"])
 check("original store path",
       d["messages"] == os.path.join(BRIDGE_DIR, "store", "messages.db"), d["messages"])
-check("default bridge", d["bridge"] == "http://localhost:8080", d["bridge"])
+check("default bridge", d["bridge"] == "http://127.0.0.1:8080", d["bridge"])
 
 print("\nnaming an account in instances.conf")
 p = resolve(WHATSAPP_INSTANCES_FILE=CONF, WHATSAPP_INSTANCE_NAME="personal")
 check("store derived from the name",
       p["store"] == os.path.join(BRIDGE_DIR, "store-personal"), p["store"])
-check("port comes from the conf file", p["bridge"] == "http://localhost:8080", p["bridge"])
+check("port comes from the conf file", p["bridge"] == "http://127.0.0.1:8080", p["bridge"])
 check("description comes from the conf file",
       p["description"] == "Personal US number, family and friends", p["description"])
 check("Claude sees a prefixed name", p["server"] == "whatsapp-personal", p["server"])
 
 w = resolve(WHATSAPP_INSTANCES_FILE=CONF, WHATSAPP_INSTANCE_NAME="work")
-check("second account gets its own port", w["bridge"] == "http://localhost:8081", w["bridge"])
+check("second account gets its own port", w["bridge"] == "http://127.0.0.1:8081", w["bridge"])
 check("second account gets its own store", w["store"] != p["store"])
 check("second account gets its own transcripts", w["transcripts"] != p["transcripts"])
 
@@ -89,7 +89,7 @@ check("a skipped number is not eaten from the description",
 check("no number claimed for it", "number" not in n["account"])
 
 lo = resolve(WHATSAPP_INSTANCES_FILE=CONF, WHATSAPP_INSTANCE_NAME="loose")
-check("no spaces around commas is fine", lo["bridge"] == "http://localhost:8083", lo["bridge"])
+check("no spaces around commas is fine", lo["bridge"] == "http://127.0.0.1:8083", lo["bridge"])
 check("quotes are optional", lo["description"] == "Unquoted description", lo["description"])
 
 print("\nthe label is reported, but so is the real number")
@@ -131,7 +131,7 @@ print("\nan unknown name falls back rather than crashing")
 u = resolve(WHATSAPP_INSTANCES_FILE=CONF, WHATSAPP_INSTANCE_NAME="nosuch")
 check("still starts", u["name"] == "nosuch")
 check("uses the default store", u["store"] == os.path.join(BRIDGE_DIR, "store"), u["store"])
-check("uses the default port", u["bridge"] == "http://localhost:8080")
+check("uses the default port", u["bridge"] == "http://127.0.0.1:8080")
 
 shutil.rmtree(TMP, ignore_errors=True)
 
