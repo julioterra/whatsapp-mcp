@@ -28,6 +28,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	wastore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -1375,12 +1376,14 @@ func main() {
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 
-		case *events.LoggedOut:
-			// whatsmeow deletes the link concurrently with this event, so
-			// hand it to main to disconnect and exit rather than exiting here.
-			select {
-			case loggedOut <- struct{}{}:
-			default:
+		case *events.LoggedOut, *events.ClientOutdated:
+			// whatsmeow deletes the link concurrently with LoggedOut, so
+			// hand these to main to disconnect and exit rather than exiting here.
+			if msg, ok := needsPersonMessage(evt); ok {
+				select {
+				case needsPerson <- msg:
+				default:
+				}
 			}
 		}
 	})
@@ -1435,12 +1438,13 @@ func main() {
 	time.Sleep(2 * time.Second)
 
 	if !client.IsConnected() {
-		// An expired link shows up here first, as a connect failure that
-		// also raises LoggedOut. That needs a person; anything else may be
-		// transient (no network yet at boot) and is worth retrying.
+		// An expired link or an outdated client shows up here first, as a
+		// connect failure that also raises LoggedOut or ClientOutdated. Those
+		// need a person; anything else may be transient (no network yet at
+		// boot) and is worth retrying.
 		select {
-		case <-loggedOut:
-			stopForPerson(loggedOutMessage())
+		case msg := <-needsPerson:
+			stopForPerson(msg)
 		default:
 		}
 		logger.Errorf("Failed to establish stable connection")
@@ -1465,16 +1469,17 @@ func main() {
 
 	fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
 
-	// Wait for termination signal, or for the phone to end the link. Staying
-	// up after a logout would keep the API answering while nothing new could
-	// ever arrive -- a bridge that looks healthy and is not.
+	// Wait for termination signal, or for WhatsApp to end the session for
+	// good (link ended, or this client version refused). Staying up after
+	// either would keep the API answering while nothing new could ever
+	// arrive -- a bridge that looks healthy and is not.
 	select {
 	case <-exitChan:
 		fmt.Println("Disconnecting...")
 		client.Disconnect()
-	case <-loggedOut:
+	case msg := <-needsPerson:
 		client.Disconnect()
-		stopForPerson(loggedOutMessage())
+		stopForPerson(msg)
 	}
 }
 
@@ -1483,11 +1488,25 @@ func main() {
 // -- should be attempted.
 var unattended = os.Getenv("WHATSAPP_UNATTENDED") != ""
 
-// loggedOut carries whatsmeow's LoggedOut event from its handler to main.
-var loggedOut = make(chan struct{}, 1)
+// needsPerson carries, from whatsmeow's event handler to main, the reason a
+// session has ended in a way that retrying cannot fix.
+var needsPerson = make(chan string, 1)
 
-func loggedOutMessage() string {
-	return fmt.Sprintf("%q was logged out by the phone, or its link expired. Re-link it in Terminal: go run main.go %s", instanceName, instanceName)
+// needsPersonMessage says whether a whatsmeow event ends the session for good,
+// and what a person must do about it.
+//
+// ClientOutdated (405) means WhatsApp refuses the web client version that
+// whatsmeow hardcodes. whatsmeow keeps the socket open and the bridge used to
+// keep serving its API, so on 2026-12-07 both bridges reported "running" for a
+// night while receiving nothing. Only a whatsmeow update fixes it.
+func needsPersonMessage(evt interface{}) (string, bool) {
+	switch evt.(type) {
+	case *events.LoggedOut:
+		return fmt.Sprintf("%q was logged out by the phone, or its link expired. Re-link it in Terminal: go run main.go %s", instanceName, instanceName), true
+	case *events.ClientOutdated:
+		return fmt.Sprintf("%q was refused by WhatsApp as an outdated client (405, version %s). Update whatsmeow: in whatsapp-bridge/, go get go.mau.fi/whatsmeow@latest && go mod tidy, then ./always-on.sh restart", instanceName, wastore.GetWAVersion()), true
+	}
+	return "", false
 }
 
 // stopForPerson exits for a problem only a person can fix. The exit code is 0
