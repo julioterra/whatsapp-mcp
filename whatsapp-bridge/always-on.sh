@@ -81,7 +81,8 @@ latest_log() {
 }
 
 # The bridge's own explanation when it stopped for something only a person
-# can fix (not linked, link expired, wrong phone). Empty if it didn't.
+# can fix (not linked, link expired, wrong phone, client outdated). Empty if
+# it didn't.
 needs_attention() {
 	local log
 	log="$(latest_log "$1")"
@@ -131,7 +132,8 @@ write_plist() {
 	<key>RunAtLoad</key>
 	<true/>
 	<!-- Restart on exit 1 (no network, failed connect). Exit 0 means a person is
-	     needed (not linked, logged out, wrong phone); retrying cannot fix that. -->
+	     needed (not linked, logged out, wrong phone, client outdated); retrying
+	     cannot fix that. -->
 	<key>KeepAlive</key>
 	<dict>
 		<key>SuccessfulExit</key>

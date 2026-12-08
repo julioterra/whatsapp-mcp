@@ -999,3 +999,23 @@ func TestDailyLogRotatesWhileRunning(t *testing.T) {
 		t.Error("a log 31 days old survived")
 	}
 }
+
+// A refused client version must stop the bridge like a logout does: staying up
+// keeps the API answering while nothing can arrive, and launchd restarts would
+// only be refused again.
+func TestNeedsPersonMessage(t *testing.T) {
+	for _, evt := range []interface{}{&events.LoggedOut{}, &events.ClientOutdated{}} {
+		if msg, ok := needsPersonMessage(evt); !ok || msg == "" {
+			t.Errorf("%T: got (%q, %v), want a message and true", evt, msg, ok)
+		}
+	}
+	msg, _ := needsPersonMessage(&events.ClientOutdated{})
+	if !strings.Contains(msg, "405") || !strings.Contains(msg, "whatsmeow") {
+		t.Errorf("ClientOutdated message should name the 405 and the fix: %q", msg)
+	}
+	for _, evt := range []interface{}{&events.Connected{}, &events.Disconnected{}, &events.StreamReplaced{}} {
+		if _, ok := needsPersonMessage(evt); ok {
+			t.Errorf("%T should not stop the bridge", evt)
+		}
+	}
+}
